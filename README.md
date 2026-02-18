@@ -31,21 +31,20 @@ A 1D buffer is a buffer of a single row.
 ### Create a planar buffer
 
 ```zig
-const pb = try PlanarBuffer(f32, 4, .{
-    .width = 640,
-    .height = 480,
-    .alignment = 16,
-}).init(allocator);
-defer pb.deinit();
+const std = @import("std");
+const mem = std.mem;
+const pb = @import("planar-buffer");
+
+const buffer = try pb.PlanarBuffer(f32, mem.Alignment.@"16").init(allocator, 4, 640, 480);
+defer buffer.deinit(allocator);
 
 // Extract a subbuffer
-const roi = Roi{
+const roi = pb.Roi{
     .x = 160,
     .y = 120,
     .width = 160,
     .height = 120,
 };
-const subRegion = try pb.readRegion(allocator, roi);
-defer subRegion.deinit();
-
+const subRegion = try buffer.readRegion(allocator, roi);
+defer subRegion.deinit(allocator);
 ```
