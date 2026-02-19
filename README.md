@@ -1,65 +1,99 @@
 # Planar Buffer
 
-A Zig library for working with planar buffers.
-
+A Zig library for working with planar (non-interleaved) buffers.
 
 ## Overview
 
-Planar buffers are a data structure that stores data in contiguous array of data. This means that all data is stored in a single array, one channel after another. This allows for efficient memory access and manipulation of data.
+Planar buffers store multi-channel data in a contiguous array, one channel after another. This layout is common in image processing, audio, and signal processing where per-channel operations benefit from sequential memory access.
 
----
-
-### 2D Buffers
-
-For 2D buffers, the data is stored one row after another. Row-major storage.
-
-    [R1, R1, R1, R1, R2, R2, R2, R2, R3, R3, R3, R3]
-    
-If the planar buffer is configured with an alignment, the channel is padded with zeros at the end.
-
-    [R1, R1, R1, R1, R2, R2, R2, R2, R3, R3, R3, R3, 0, 0, 0, 0]
-
-### 1D Buffers
-
-A 1D buffer is a buffer of a single row.
-
-
----
-
-## SIMD
-
-The `alignment` parameter is the main lever for SIMD-friendly use. When you pass an alignment value, each channel's allocation is padded to that boundary, and the backing slice is tagged with the same alignment in the type system.
-
-This means that when you call `channelData()`, the returned slice is guaranteed to start on an aligned address — no scalar prologue needed for a SIMD load. For `f32` data and 128-bit registers (SSE / NEON), use `mem.Alignment.@"16"`. For 256-bit (AVX2), use `mem.Alignment.@"32"`.
-
-```zig
-// 32-byte aligned channels — each channelData() slice is safe to load with AVX2
-const buffer = try pb.PlanarBuffer(f32, mem.Alignment.@"32").init(allocator, 4, 640, 480);
+```
+Channel 0                Channel 1
+[R0, R1, R2, R3, ...]   [G0, G1, G2, G3, ...]
 ```
 
-No explicit SIMD intrinsics live in this library. The aligned slices are meant to be handed directly to your own vectorized loops or to Zig's auto-vectorizer; the library just ensures the data contract that makes that safe.
+Within each channel, elements are stored in row-major order. When an alignment is specified, each channel is padded to the alignment boundary:
 
----
+```
+Channel 0          pad   Channel 1          pad
+[R0, R1, R2, R3,  0, 0] [G0, G1, G2, G3,  0, 0]
+```
 
 ## Usage
 
-### Create a planar buffer
+### Creating a buffer
+
+`PlanarBuffer` is parameterized by element type and alignment. The `init` function takes the number of channels, width, and height.
 
 ```zig
 const std = @import("std");
 const mem = std.mem;
 const pb = @import("planar-buffer");
 
+// 4-channel 640x480 buffer of f32, 16-byte aligned
 const buffer = try pb.PlanarBuffer(f32, mem.Alignment.@"16").init(allocator, 4, 640, 480);
 defer buffer.deinit(allocator);
+```
 
-// Extract a subbuffer
+### Accessing channel data
+
+`channelData` returns an aligned slice for a given channel. `channelOffset` returns the element offset of a channel within the backing array.
+
+```zig
+const ch0 = try buffer.channelData(0);
+// ch0 is []align(16) f32 — safe for SIMD loads
+
+const offset = try buffer.channelOffset(1);
+// offset into buffer.data where channel 1 begins
+```
+
+### Extracting a region
+
+`readRegion` copies a rectangular sub-region into a new buffer.
+
+```zig
 const roi = pb.Roi{
     .x = 160,
     .y = 120,
     .width = 160,
     .height = 120,
 };
-const subRegion = try buffer.readRegion(allocator, roi);
-defer subRegion.deinit(allocator);
+
+const sub = try buffer.readRegion(allocator, roi);
+defer sub.deinit(allocator);
 ```
+
+### Writing to a channel region
+
+`writeChannel` writes a flat data slice into a rectangular region of a single channel.
+
+```zig
+const pixels: []const f32 = &.{ 1.0, 2.0, 3.0, 4.0 };
+const region = pb.Roi{ .x = 0, .y = 0, .width = 2, .height = 2 };
+
+try buffer.writeChannel(0, region, pixels);
+```
+
+### Copying between buffers
+
+`copyIntoRegion` copies a region from a source buffer into a region of the destination buffer. Both regions must have the same dimensions and both buffers must have the same number of channels.
+
+```zig
+var dst = try pb.PlanarBuffer(f32, mem.Alignment.@"16").init(allocator, 4, 640, 480);
+defer dst.deinit(allocator);
+
+const srcRoi = pb.Roi{ .x = 0, .y = 0, .width = 100, .height = 100 };
+const dstRoi = pb.Roi{ .x = 50, .y = 50, .width = 100, .height = 100 };
+
+try dst.copyIntoRegion(dstRoi, buffer, srcRoi);
+```
+
+## SIMD alignment
+
+The `alignment` compile-time parameter pads each channel to the specified byte boundary. The returned slices from `channelData` carry the alignment in the type system, so SIMD loads are safe without a scalar prologue.
+
+| Alignment | Use case |
+|-----------|----------|
+| `mem.Alignment.@"16"` | 128-bit registers (SSE, NEON) |
+| `mem.Alignment.@"32"` | 256-bit registers (AVX2) |
+
+No SIMD intrinsics are included in this library. The aligned slices are meant to be passed to your own vectorized loops or Zig's auto-vectorizer.
