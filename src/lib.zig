@@ -119,6 +119,27 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
                 }
             }
         }
+
+        /// Writes data to a region of a single channel in the buffer.
+        pub fn writeChannel(self: PlanarBufferT, channelIndex: usize, region: Roi, data: []const T) !void {
+            if (!self.channelIndexIsValid(channelIndex)) {
+                return error.InvalidChannelIndex;
+            }
+
+            if (data.len != region.width * region.height) {
+                return error.InvalidDataSize;
+            }
+
+            if (self.roiIsOutOfBounds(region)) {
+                return error.OutOfBounds;
+            }
+
+            const chOffset = try self.channelOffset(channelIndex);
+            for (0..region.height) |row| {
+                const rowOffset = chOffset + (self.width * (region.y + row)) + region.x;
+                @memcpy(self.data[rowOffset .. rowOffset + region.width], data[row * region.width .. row * region.width + region.width]);
+            }
+        }
     };
 }
 
