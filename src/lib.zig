@@ -11,6 +11,10 @@ pub const Roi = struct {
     height: usize,
 };
 
+pub const ChannelInfo = struct {
+    name: []const u8,
+};
+
 /// Represents a multi-channel buffer of homogenous data.
 pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
     const DataT = []align(alignment.toByteUnits()) T;
@@ -18,7 +22,7 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
     return struct {
         width: usize,
         height: usize,
-        numChannels: usize,
+        channels: []const ChannelInfo,
         channelAlignedElemLen: usize,
         data: DataT,
 
@@ -28,20 +32,24 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
             return roi.x + roi.width > self.width or roi.y + roi.height > self.height;
         }
 
-        inline fn channelIndexIsValid(self: PlanarBufferT, channelIndex: usize) bool {
-            return channelIndex < self.numChannels;
+        inline fn channelIndexIsValid(self: PlanarBufferT, chIndex: usize) bool {
+            return chIndex < self.channels.len;
         }
 
         /// Initiates a planar buffer with the given options of width, height and alignment.
         /// The data is zeroed to give predicted values.
-        pub fn init(allocator: Allocator, numChannels: usize, width: usize, height: usize) !PlanarBufferT {
+        pub fn init(allocator: Allocator, channels: []const ChannelInfo, width: usize, height: usize) !PlanarBufferT {
             const channelLogicalLen = try std.math.mul(usize, width, height);
             const channelAlignedByteLen = mem.alignForward(usize, height * width * @sizeOf(T), alignment.toByteUnits());
             const channelAlignedElemLen = @divExact(channelAlignedByteLen, @sizeOf(T));
-            const totalBufferLen = try std.math.mul(usize, channelAlignedElemLen, numChannels);
+            const totalBufferLen = try std.math.mul(usize, channelAlignedElemLen, channels.len);
+
+            const channelSlice = try allocator.alloc(ChannelInfo, channels.len);
+            errdefer allocator.free(channelSlice);
+            @memcpy(channelSlice, channels);
 
             const data = try allocator.alignedAlloc(T, alignment, totalBufferLen);
-            for (0..numChannels) |channel| {
+            for (0..channels.len) |channel| {
                 const offset = channel * channelAlignedElemLen;
                 @memset(data[offset .. offset + channelAlignedElemLen][channelLogicalLen..], 0);
             }
@@ -49,22 +57,33 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
             return PlanarBufferT{
                 .width = width,
                 .height = height,
-                .numChannels = numChannels,
+                .channels = channelSlice,
                 .channelAlignedElemLen = channelAlignedElemLen,
                 .data = data,
             };
         }
 
         pub fn deinit(self: PlanarBufferT, allocator: Allocator) void {
+            allocator.free(self.channels);
             allocator.free(self.data);
         }
 
+        /// Get the channel index by name
+        pub fn channelIndex(self: PlanarBufferT, name: []const u8) !usize {
+            for (self.channels, 0..) |channel, i| {
+                if (std.mem.eql(u8, channel.name, name)) {
+                    return i;
+                }
+            }
+            return error.ChannelNotFound;
+        }
+
         /// Returns the offset of the given channel
-        pub fn channelOffset(self: PlanarBufferT, channelIndex: usize) !usize {
-            if (!self.channelIndexIsValid(channelIndex)) {
+        pub fn channelOffset(self: PlanarBufferT, chIndex: usize) !usize {
+            if (!self.channelIndexIsValid(chIndex)) {
                 return error.InvalidChannelIndex;
             }
-            return std.math.mul(usize, channelIndex, self.channelAlignedElemLen);
+            return std.math.mul(usize, chIndex, self.channelAlignedElemLen);
         }
 
         /// Returns a bounded slice of the given channel, without potential padding.
@@ -79,10 +98,10 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
                 return error.OutOfBounds;
             }
 
-            var region = try PlanarBufferT.init(allocator, self.numChannels, roi.width, roi.height);
+            var region = try PlanarBufferT.init(allocator, self.channels, roi.width, roi.height);
             errdefer region.deinit(allocator);
 
-            for (0..self.numChannels) |c| {
+            for (0..self.channels.len) |c| {
                 const selfOffset = try self.channelOffset(c);
                 const regionOffset = try region.channelOffset(c);
                 for (0..roi.height) |row| {
@@ -105,11 +124,11 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
                 return error.OutOfBounds;
             }
 
-            if (self.numChannels != sourceBuffer.numChannels) {
+            if (self.channels.len != sourceBuffer.channels.len) {
                 return error.IncompatibleChannelCount;
             }
 
-            for (0..self.numChannels) |channel| {
+            for (0..self.channels.len) |channel| {
                 const selfPos = try self.channelOffset(channel);
                 const sourcePos = try sourceBuffer.channelOffset(channel);
                 for (0..region.height) |row| {
@@ -121,8 +140,8 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
         }
 
         /// Writes data to a region of a single channel in the buffer.
-        pub fn writeChannel(self: PlanarBufferT, channelIndex: usize, region: Roi, data: []const T) !void {
-            if (!self.channelIndexIsValid(channelIndex)) {
+        pub fn writeChannel(self: PlanarBufferT, chIndex: usize, region: Roi, data: []const T) !void {
+            if (!self.channelIndexIsValid(chIndex)) {
                 return error.InvalidChannelIndex;
             }
 
@@ -134,7 +153,7 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
                 return error.OutOfBounds;
             }
 
-            const chOffset = try self.channelOffset(channelIndex);
+            const chOffset = try self.channelOffset(chIndex);
             for (0..region.height) |row| {
                 const rowOffset = chOffset + (self.width * (region.y + row)) + region.x;
                 @memcpy(self.data[rowOffset .. rowOffset + region.width], data[row * region.width .. row * region.width + region.width]);
@@ -146,13 +165,13 @@ pub fn PlanarBuffer(comptime T: type, alignment: mem.Alignment) type {
 test "channel offset" {
     const allocator = std.testing.allocator;
 
-    const pb = try PlanarBuffer(f32, mem.Alignment.@"1").init(allocator, 1, 3, 3);
+    const pb = try PlanarBuffer(f32, mem.Alignment.@"1").init(allocator, &.{.{ .name = "channel1" }}, 3, 3);
     defer pb.deinit(allocator);
 
     try std.testing.expectEqual(0, pb.channelOffset(0));
-    try std.testing.expectEqual(9, pb.channelOffset(1));
+    try std.testing.expectError(error.InvalidChannelIndex, pb.channelOffset(1));
 
-    const pb2 = try PlanarBuffer(f32, mem.Alignment.@"16").init(allocator, 1, 3, 3);
+    const pb2 = try PlanarBuffer(f32, mem.Alignment.@"16").init(allocator, &.{ .{ .name = "channel1" }, .{ .name = "channel2" } }, 3, 3);
     defer pb2.deinit(allocator);
 
     try std.testing.expectEqual(0, pb2.channelOffset(0));
@@ -162,13 +181,18 @@ test "channel offset" {
 test "channel data" {
     const allocator = std.testing.allocator;
 
-    const pb = try PlanarBuffer(f32, mem.Alignment.@"1").init(allocator, 1, 0, 0);
+    const pb = try PlanarBuffer(f32, mem.Alignment.@"1").init(allocator, &.{.{ .name = "channel1" }}, 0, 0);
     defer pb.deinit(allocator);
 
     const chData = try pb.channelData(0);
     try std.testing.expectEqual(0, chData.len);
 
-    const pb2 = try PlanarBuffer(f32, mem.Alignment.@"1").init(allocator, 2, 2, 2);
+    const pb2 = try PlanarBuffer(f32, mem.Alignment.@"1").init(
+        allocator,
+        &.{ .{ .name = "channel1" }, .{ .name = "channel2" } },
+        2,
+        2,
+    );
     defer pb2.deinit(allocator);
 
     const chData0 = try pb2.channelData(0);
@@ -179,7 +203,12 @@ test "channel data" {
 test "read region" {
     const allocator = std.testing.allocator;
 
-    var pb = try PlanarBuffer(u8, mem.Alignment.@"8").init(allocator, 2, 4, 4);
+    var pb = try PlanarBuffer(u8, mem.Alignment.@"8").init(
+        allocator,
+        &.{ .{ .name = "channel1" }, .{ .name = "channel2" } },
+        4,
+        4,
+    );
     defer pb.deinit(allocator);
 
     for (0..pb.data.len) |i| {
